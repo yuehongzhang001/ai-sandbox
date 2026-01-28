@@ -1,0 +1,9 @@
+README.md
+pyproject.toml
+sandbox.py
+sandbox_cli.egg-info/PKG-INFO
+sandbox_cli.egg-info/SOURCES.txt
+sandbox_cli.egg-info/dependency_links.txt
+sandbox_cli.egg-info/entry_points.txt
+sandbox_cli.egg-info/requires.txt
+sandbox_cli.egg-info/top_level.txt

@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sandbox-cli"
+version = "0.1.0"
+description = "Sandbox CLI"
+requires-python = ">=3.9"
+dependencies = ["typer>=0.9"]
+scripts = { sandbox = "sandbox:app" }
+
+[tool.setuptools]
+py-modules = ["sandbox"]
