@@ -4,6 +4,20 @@
 
 ## 安装（方案 B：本地开发模式）
 
+
+
+创建虚拟环境：
+
+```bash
+python -m venv .venv
+```
+
+激活虚拟环境：
+
+```bash
+source .venv/bin/activate
+```
+
 在项目根目录执行：
 
 ```bash

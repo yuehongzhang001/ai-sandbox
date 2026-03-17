@@ -152,7 +152,14 @@ def add(
     full_sandbox_path.parent.mkdir(parents=True, exist_ok=True)
 
     if full_sandbox_path.exists():
-        raise typer.Exit(f"Destination exists: {full_sandbox_path}")
+        typer.confirm(f"Destination exists: {full_sandbox_path}. Overwrite?", abort=True)
+        if full_sandbox_path.is_dir() and not full_sandbox_path.is_symlink():
+            shutil.rmtree(full_sandbox_path)
+        else:
+            full_sandbox_path.unlink()
+
+        entries = index.get("entries", [])
+        index["entries"] = [e for e in entries if e.get("sandbox_path") != str(sandbox_path)]
 
     if final_mode == "link":
         try:
