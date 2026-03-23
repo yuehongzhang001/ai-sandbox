@@ -104,6 +104,93 @@ def _add_entry(
     index["entries"] = entries
 
 
+def _remove_existing_entry(index: Dict[str, Any], sandbox_path: Path) -> None:
+    entries = index.get("entries", [])
+    index["entries"] = [e for e in entries if e.get("sandbox_path") != str(sandbox_path)]
+
+
+def _add_single_file(
+    root: Path,
+    index: Dict[str, Any],
+    source: Path,
+    sandbox_path: Path,
+    final_mode: str,
+) -> None:
+    full_sandbox_path = root / sandbox_path
+    full_sandbox_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if full_sandbox_path.exists():
+        typer.confirm(f"Destination exists: {full_sandbox_path}. Overwrite?", abort=True)
+        if full_sandbox_path.is_dir() and not full_sandbox_path.is_symlink():
+            shutil.rmtree(full_sandbox_path)
+        else:
+            full_sandbox_path.unlink()
+        _remove_existing_entry(index, sandbox_path)
+
+    if final_mode == "link":
+        try:
+            os.symlink(source, full_sandbox_path)
+        except OSError:
+            try:
+                os.link(source, full_sandbox_path)
+            except OSError as exc:
+                raise typer.Exit(f"Failed to link file: {exc}") from exc
+        entry = {
+            "sandbox_path": str(sandbox_path),
+            "source_path": str(source.resolve()),
+            "mode": "link",
+            "hash": None,
+            "last_sync_at": None,
+            "status": "linked",
+            "auto_watch": None,
+        }
+    else:
+        shutil.copy2(source, full_sandbox_path)
+        auto_watch = typer.confirm(
+            f"Disable auto watch for this file? [{source.name}]",
+            default=False,
+        )
+        entry = {
+            "sandbox_path": str(sandbox_path),
+            "source_path": str(source.resolve()),
+            "mode": "copy",
+            "hash": _sha256(full_sandbox_path),
+            "last_sync_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "status": "clean",
+            "auto_watch": not auto_watch,
+        }
+
+    _add_entry(index, entry)
+    typer.echo(f"Added {source} -> {sandbox_path} ({final_mode})")
+
+
+def _match_entry(entries: List[Dict[str, Any]], path: str) -> Dict[str, Any]:
+    sandbox_rel = _sandbox_rel_path(path)
+    sandbox_path = str(sandbox_rel)
+
+    exact_matches = [e for e in entries if e.get("sandbox_path") == sandbox_path]
+    if len(exact_matches) == 1:
+        return exact_matches[0]
+    if len(exact_matches) > 1:
+        raise typer.Exit(f"Multiple entries found for: {sandbox_path}")
+
+    if len(sandbox_rel.parts) == 1:
+        name_matches = [
+            e
+            for e in entries
+            if Path(str(e.get("sandbox_path", ""))).name == sandbox_rel.name
+        ]
+        if len(name_matches) == 1:
+            return name_matches[0]
+        if len(name_matches) > 1:
+            matches = ", ".join(str(e["sandbox_path"]) for e in name_matches)
+            raise typer.Exit(
+                f"Multiple entries match filename {sandbox_rel.name}: {matches}"
+            )
+
+    raise typer.Exit(f"Entry not found: {sandbox_path}")
+
+
 @app.command()
 def init(
     path: Optional[Path] = typer.Option(
@@ -131,7 +218,7 @@ def init(
 
 @app.command()
 def add(
-    source: Path = typer.Argument(..., exists=True, dir_okay=False),
+    source: List[Path] = typer.Argument(..., exists=True, dir_okay=False),
     dest: Optional[str] = typer.Option(None, "--dest", help="Destination path under sandbox root."),
     mode: Optional[str] = typer.Option(None, "--mode", help="Mode: link or copy."),
 ) -> None:
@@ -144,63 +231,34 @@ def add(
         raise typer.Exit("Invalid mode. Use link or copy.")
 
     dest_rel = _validate_dest(dest)
-    if dest_rel == Path():
-        dest_rel = Path(source.name)
+    dest_is_dir = bool(dest) and (
+        dest.endswith("/") or dest.endswith(os.sep) or (root / dest_rel).is_dir()
+    )
+    sources = [s.resolve() for s in source]
+    if not sources:
+        raise typer.Exit("Provide at least one source file.")
 
-    sandbox_path = dest_rel
-    full_sandbox_path = root / sandbox_path
-    full_sandbox_path.parent.mkdir(parents=True, exist_ok=True)
-
-    if full_sandbox_path.exists():
-        typer.confirm(f"Destination exists: {full_sandbox_path}. Overwrite?", abort=True)
-        if full_sandbox_path.is_dir() and not full_sandbox_path.is_symlink():
-            shutil.rmtree(full_sandbox_path)
-        else:
-            full_sandbox_path.unlink()
-
-        entries = index.get("entries", [])
-        index["entries"] = [e for e in entries if e.get("sandbox_path") != str(sandbox_path)]
-
-    if final_mode == "link":
-        try:
-            os.symlink(source, full_sandbox_path)
-        except OSError:
-            try:
-                os.link(source, full_sandbox_path)
-            except OSError as exc:
-                raise typer.Exit(f"Failed to link file: {exc}") from exc
-        entry = {
-            "sandbox_path": str(sandbox_path),
-            "source_path": str(source.resolve()),
-            "mode": "link",
-            "hash": None,
-            "last_sync_at": None,
-            "status": "linked",
-            "auto_watch": None,
-        }
-    else:
-        shutil.copy2(source, full_sandbox_path)
-        auto_watch = typer.confirm(
-            "Disable auto watch for this file?", default=False
+    if len(sources) > 1 and dest_rel != Path() and not dest_is_dir:
+        raise typer.Exit(
+            "When adding multiple files, --dest must be a directory path. "
+            "Use a trailing slash if the directory does not exist yet."
         )
-        entry = {
-            "sandbox_path": str(sandbox_path),
-            "source_path": str(source.resolve()),
-            "mode": "copy",
-            "hash": _sha256(full_sandbox_path),
-            "last_sync_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "status": "clean",
-            "auto_watch": not auto_watch,
-        }
 
-    _add_entry(index, entry)
+    for src in sources:
+        if dest_rel == Path():
+            sandbox_path = Path(src.name)
+        elif len(sources) == 1:
+            sandbox_path = dest_rel
+        else:
+            sandbox_path = dest_rel / src.name
+        _add_single_file(root, index, src, sandbox_path, final_mode)
+
     _save_index(root, index)
-    typer.echo(f"Added {source} -> {sandbox_path} ({final_mode})")
 
 
 @app.command()
 def link(
-    source: Path = typer.Argument(..., exists=True, dir_okay=False),
+    source: List[Path] = typer.Argument(..., exists=True, dir_okay=False),
     dest: Optional[str] = typer.Option(None, "--dest", help="Destination path under sandbox root."),
 ) -> None:
     add(source=source, dest=dest, mode="link")
@@ -208,7 +266,7 @@ def link(
 
 @app.command()
 def copy(
-    source: Path = typer.Argument(..., exists=True, dir_okay=False),
+    source: List[Path] = typer.Argument(..., exists=True, dir_okay=False),
     dest: Optional[str] = typer.Option(None, "--dest", help="Destination path under sandbox root."),
 ) -> None:
     add(source=source, dest=dest, mode="copy")
@@ -346,30 +404,31 @@ def move(
 
 @app.command()
 def remove(
-    path: str = typer.Argument(..., help="Path under sandbox root to remove."),
+    paths: List[str] = typer.Argument(..., help="One or more paths under sandbox root to remove."),
 ) -> None:
     root = _find_sandbox_root(Path.cwd())
     index = _load_index(root)
     entries: List[Dict[str, Any]] = index.get("entries", [])
+    entries_to_remove: List[Dict[str, Any]] = []
+    sandbox_paths: List[str] = []
 
-    sandbox_rel = _sandbox_rel_path(path)
-    sandbox_path = str(sandbox_rel)
+    for path in paths:
+        matched = _match_entry(entries, path)
+        entries_to_remove.append(matched)
+        sandbox_paths.append(str(matched["sandbox_path"]))
 
-    matched = [e for e in entries if e.get("sandbox_path") == sandbox_path]
-    if not matched:
-        raise typer.Exit(f"Entry not found: {sandbox_path}")
-    if len(matched) > 1:
-        raise typer.Exit(f"Multiple entries found for: {sandbox_path}")
+    for sandbox_path in sandbox_paths:
+        sandbox_abs = root / sandbox_path
+        if sandbox_abs.exists():
+            sandbox_abs.unlink()
+        else:
+            typer.echo(f"Missing sandbox file: {sandbox_abs}")
 
-    sandbox_abs = root / sandbox_rel
-    if sandbox_abs.exists():
-        sandbox_abs.unlink()
-    else:
-        typer.echo(f"Missing sandbox file: {sandbox_abs}")
-
-    index["entries"] = [e for e in entries if e is not matched[0]]
+    index["entries"] = [e for e in entries if e not in entries_to_remove]
     _save_index(root, index)
-    typer.echo(f"Removed {sandbox_path}")
+
+    for sandbox_path in sandbox_paths:
+        typer.echo(f"Removed {sandbox_path}")
 
 
 if __name__ == "__main__":
